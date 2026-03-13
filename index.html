@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>星钻心动 - 3D纪念日相册</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #00050a; cursor: pointer; }
+        canvas { display: block; }
+        #tip { 
+            position: absolute; bottom: 20px; width: 100%; text-align: center; 
+            color: #b76e79; font-family: "Microsoft YaHei", sans-serif;
+            pointer-events: none; text-shadow: 0 0 10px rgba(0,0,0,0.8);
+            z-index: 10;
+        }
+        /* 原图查看层 */
+        #photoOverlay {
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.92);
+            z-index: 100; justify-content: center; align-items: center;
+        }
+        #photoOverlay.show { display: flex; }
+        #photoOverlayInner {
+            position: relative;
+            max-width: 100vw;
+            max-height: 100vh;
+            padding: 12px;
+            box-sizing: border-box;
+        }
+        #photoOverlay img {
+            max-width: 100%;
+            max-height: calc(100vh - 24px);
+            object-fit: contain;
+            display: block;
+        }
+        #photoOverlayBack {
+            position: absolute;
+            right: 8px;
+            top: 8px;
+            width: 32px;
+            height: 32px;
+            border-radius: 999px;
+            background: radial-gradient(circle at 30% 30%, #ffe4ef, #b76e79);
+            box-shadow:
+                0 0 10px rgba(0,0,0,0.6),
+                0 0 18px rgba(255,182,193,0.65);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+        }
+        #photoOverlayBack::before {
+            content: "↩";
+            color: #2b1214;
+            font-size: 18px;
+            font-weight: 600;
+        }
+        /* 祝福文字层 */
+        #annivMsg {
+            position: fixed;
+            left: 50%;
+            top: 10%;
+            transform: translate(-50%, -50%) scale(0.98);
+            opacity: 0;
+            z-index: 50;
+            pointer-events: none;
+            color: rgba(255, 210, 225, 0.95);
+            font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+            font-size: clamp(20px, 5vw, 44px);
+            letter-spacing: 2px;
+            text-shadow:
+                0 0 14px rgba(183,110,121,0.35),
+                0 0 32px rgba(255,182,193,0.20),
+                0 2px 18px rgba(0,0,0,0.55);
+            transition: opacity 700ms ease, transform 900ms cubic-bezier(.16,1,.3,1);
+        }
+        #annivMsg.show {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+        }
+    </style>
+</head>
+<body>
+    <div id="tip">双击：凝聚成球 | 单击空白：回到心形 | 球状可拖拽旋转 | 仅球状点照片看大图</div>
+    <div id="photoOverlay">
+        <div id="photoOverlayInner">
+            <img id="photoOverlayImg" src="" alt="">
+            <div id="photoOverlayBack"></div>
+        </div>
+    </div>
+    <div id="annivMsg" class="show">璐宝，三周年纪念日快乐ovo！</div>
+    <!-- 背景音乐：请将 bgm.mp3 放在当前目录，可按需要改文件名 -->
+    <audio id="bgm" src="./bgm.mp3" loop autoplay playsinline></audio>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { gsap } from 'https://cdn.skypack.dev/gsap';
+    
+        const PHOTO_COUNT = 34; // 当前照片数量
+        let scene, camera, renderer, photoInstances = [], currentState = 'HEART';
+        let stars, clickTimer = null; // 单击空白回心形用
+        let raycaster, mouse;
+        let isDragging = false, prevMouse = { x: 0, y: 0 }, skipNextClick = false;
+        let cameraAngle = { phi: Math.PI / 2, theta: 0 }, cameraDistance = 45;
+        const OVERLAY = document.getElementById('photoOverlay');
+        const OVERLAY_IMG = document.getElementById('photoOverlayImg');
+        const OVERLAY_BACK = document.getElementById('photoOverlayBack');
+        const BGM = document.getElementById('bgm');
+        const ANNIV_MSG = document.getElementById('annivMsg');
+    
+        class PhotoFrame {
+            constructor(texture, index) {
+                this.index = index;
+                this.group = new THREE.Group();
+                
+                const frameMat = new THREE.MeshStandardMaterial({
+                    color: 0xf1c4cf,
+                    metalness: 1.0,
+                    roughness: 0.15,
+                    emissive: 0x3a1c21,
+                    emissiveIntensity: 0.4
+                });
+                const frameGeo = new THREE.BoxGeometry(4.2, 5.2, 0.15);
+                const frame = new THREE.Mesh(frameGeo, frameMat);
+    
+                const photoGeo = new THREE.PlaneGeometry(4, 5);
+                // 使用 MeshBasicMaterial，尽量还原原图亮度（约等于 90% 原图）
+                const photoMat = new THREE.MeshBasicMaterial({ 
+                    map: texture,
+                    color: 0xe6e6e6, // 略微降到约 90% 亮度
+                    side: THREE.DoubleSide
+                });
+                const photo = new THREE.Mesh(photoGeo, photoMat);
+                photo.position.z = 0.08;
+                photo.userData = { type: 'photo', index };
+                this.photoMat = photoMat;
+    
+                this.group.add(frame, photo);
+                this.heartPos = this.calcHeartPos(index);
+                this.group.position.copy(this.heartPos);
+                scene.add(this.group);
+            }
+
+            setTexture(tex) {
+                if (!tex) return;
+                // Three r152+ 推荐的色彩空间设置，避免“发白”
+                tex.colorSpace = THREE.SRGBColorSpace;
+                tex.needsUpdate = true;
+                if (renderer?.capabilities?.getMaxAnisotropy) {
+                    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+                }
+                this.photoMat.map = tex;
+                this.photoMat.needsUpdate = true;
+            }
+    
+            calcHeartPos(i) {
+                const t = (i / PHOTO_COUNT) * Math.PI * 2;
+                const x = 16 * Math.pow(Math.sin(t), 3);
+                const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+                return new THREE.Vector3(x * 0.7, y * 0.7, (Math.random() - 0.5) * 4);
+            }
+    
+            explode() {
+                // 球面均匀分布：PHOTO_COUNT 张照片分布在半径 18 的球面上
+                const n = PHOTO_COUNT;
+                const i = this.index;
+                const radius = 18;
+                const phi = Math.acos(-1 + (2 * (i + 0.5)) / n);
+                const theta = Math.sqrt(n * Math.PI) * phi;
+                const x = radius * Math.cos(theta) * Math.sin(phi);
+                const y = radius * Math.sin(theta) * Math.sin(phi);
+                const z = radius * Math.cos(phi);
+                
+                gsap.to(this.group.position, {
+                    x, y, z,
+                    duration: 2, ease: "expo.out"
+                });
+            }
+    
+            reset() {
+                gsap.killTweensOf(this.group.rotation);
+                gsap.to(this.group.position, { 
+                    x: this.heartPos.x, y: this.heartPos.y, z: this.heartPos.z, 
+                    duration: 2, ease: "power3.inOut" 
+                });
+                gsap.to(this.group.rotation, { x: 0, y: 0, z: 0, duration: 2 });
+            }
+        }
+    
+        function init() {
+            // 背景音乐：桌面浏览器大多允许自动播放，移动端通常需要一次交互
+            if (BGM) {
+                BGM.volume = 0.9;
+                const tryPlay = () => {
+                    BGM.play().catch(() => {
+                        // 若被浏览器拦截，则在用户第一次交互时再尝试
+                        const resume = () => {
+                            BGM.play().catch(() => {});
+                            window.removeEventListener('pointerdown', resume);
+                            window.removeEventListener('touchstart', resume);
+                        };
+                        window.addEventListener('pointerdown', resume, { once: true });
+                        window.addEventListener('touchstart', resume, { once: true });
+                    });
+                };
+                // 尝试在加载时直接播放一次
+                tryPlay();
+            }
+
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x00050a, 0.02);
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 40;
+    
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+    
+            scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+            const pointLight = new THREE.PointLight(0xffb6c1, 3.2, 120);
+            pointLight.position.set(0, 0, 18);
+            scene.add(pointLight);
+    
+            // 先用 1x1 占位纹理立即创建相框，避免“全黑看不到任何东西”
+            const placeholder = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+            placeholder.colorSpace = THREE.SRGBColorSpace;
+            placeholder.needsUpdate = true;
+
+            const textureLoader = new THREE.TextureLoader();
+            for (let i = 1; i <= PHOTO_COUNT; i++) {
+                // 先创建，再异步加载：优先缩略图，失败则回退原图
+                const frame = new PhotoFrame(placeholder, i - 1);
+                photoInstances.push(frame);
+                (async () => {
+                    try {
+                        const t = await textureLoader.loadAsync(`./thumbs/${i}.jpg`);
+                        frame.setTexture(t);
+                    } catch (_) {
+                        try {
+                            const t2 = await textureLoader.loadAsync(`./${i}.jpg`);
+                            frame.setTexture(t2);
+                        } catch (_) {
+                            // 两种都失败就保持占位纹理
+                        }
+                    }
+                })();
+            }
+    
+            createStars();
+            raycaster = new THREE.Raycaster();
+            mouse = new THREE.Vector2();
+            window.addEventListener('resize', onWindowResize);
+    
+            window.addEventListener('click', onPointerClick);
+            window.addEventListener('dblclick', onPointerDoubleClick);
+            window.addEventListener('mousedown', onPointerDown);
+            window.addEventListener('mousemove', onPointerMove);
+            window.addEventListener('mouseup', onPointerUp);
+            window.addEventListener('touchstart', onTouchStart, { passive: false });
+            window.addEventListener('touchmove', onTouchMove, { passive: false });
+            window.addEventListener('touchend', onTouchEnd);
+    
+            OVERLAY_BACK.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                OVERLAY.classList.remove('show'); // 只关闭原图，不改变 currentState
+            });
+        }
+    
+        function getPhotoMeshes() {
+            return photoInstances.map(p => p.group.children[1]);
+        }
+    
+        function showAnnivMsg() {
+            // 出现后常驻，不再自动消失
+            ANNIV_MSG.classList.add('show');
+        }
+
+        function onPointerClick(ev) {
+            if (skipNextClick) { skipNextClick = false; return; }
+            if (isDragging) return;
+            // 只在球形状态下允许“点照片看原图”
+            if (currentState === 'EXPLODE') {
+                mouse.x = (ev.clientX / window.innerWidth) * 2 - 1;
+                mouse.y = -(ev.clientY / window.innerHeight) * 2 + 1;
+                raycaster.setFromCamera(mouse, camera);
+                const hits = raycaster.intersectObjects(getPhotoMeshes());
+                if (hits.length > 0 && hits[0].object.userData.index !== undefined) {
+                    const idx = hits[0].object.userData.index;
+                    OVERLAY_IMG.src = `./${idx + 1}.jpg`;
+                    OVERLAY.classList.add('show');
+                    return;
+                }
+            }
+
+            // 单击空白：仅在球形状态下回到心形（心形状态下单击不做任何事）
+            if (currentState === 'EXPLODE') {
+                if (clickTimer) window.clearTimeout(clickTimer);
+                clickTimer = window.setTimeout(() => {
+                    handleToHeart();
+                    clickTimer = null;
+                }, 180);
+            }
+        }
+    
+        function onPointerDoubleClick(ev) {
+            // 阻止双击的第一次 click 触发“回心形”
+            if (clickTimer) { window.clearTimeout(clickTimer); clickTimer = null; }
+            ev.preventDefault();
+            handleToBall();
+        }
+
+        function onPointerDown(ev) {
+            if (currentState !== 'EXPLODE') return;
+            isDragging = true;
+            prevMouse.x = ev.clientX;
+            prevMouse.y = ev.clientY;
+        }
+    
+        function onPointerMove(ev) {
+            if (!isDragging || currentState !== 'EXPLODE') return;
+            skipNextClick = true;
+            const dx = ev.clientX - prevMouse.x;
+            const dy = ev.clientY - prevMouse.y;
+            prevMouse.x = ev.clientX;
+            prevMouse.y = ev.clientY;
+            cameraAngle.theta -= dx * 0.005;
+            cameraAngle.phi = Math.max(0.05, Math.min(Math.PI - 0.05, cameraAngle.phi + dy * 0.005));
+            updateCameraPosition();
+        }
+    
+        function onPointerUp() {
+            isDragging = false;
+        }
+    
+        function onTouchStart(ev) {
+            if (currentState === 'EXPLODE' && ev.touches.length === 1) {
+                prevMouse.x = ev.touches[0].clientX;
+                prevMouse.y = ev.touches[0].clientY;
+            }
+        }
+        function onTouchMove(ev) {
+            if (currentState !== 'EXPLODE' || ev.touches.length !== 1) return;
+            const dx = ev.touches[0].clientX - prevMouse.x;
+            const dy = ev.touches[0].clientY - prevMouse.y;
+            if (!isDragging && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+                isDragging = true;
+                skipNextClick = true;
+            }
+            if (!isDragging) return;
+            ev.preventDefault();
+            prevMouse.x = ev.touches[0].clientX;
+            prevMouse.y = ev.touches[0].clientY;
+            cameraAngle.theta -= dx * 0.005;
+            cameraAngle.phi = Math.max(0.05, Math.min(Math.PI - 0.05, cameraAngle.phi + dy * 0.005));
+            updateCameraPosition();
+        }
+        function onTouchEnd() {
+            isDragging = false;
+        }
+
+        // 手机端“双击成球”：用两次 touchstart 的时间间隔模拟 dblclick
+        let lastTapAt = 0;
+        window.addEventListener('touchstart', (ev) => {
+            if (ev.touches.length !== 1) return;
+            const now = Date.now();
+            if (now - lastTapAt < 260) {
+                lastTapAt = 0;
+                if (clickTimer) { window.clearTimeout(clickTimer); clickTimer = null; }
+                handleToBall();
+            } else {
+                lastTapAt = now;
+            }
+        }, { passive: true });
+    
+        function updateCameraPosition() {
+            camera.position.x = cameraDistance * Math.sin(cameraAngle.phi) * Math.cos(cameraAngle.theta);
+            camera.position.y = cameraDistance * Math.sin(cameraAngle.phi) * Math.sin(cameraAngle.theta);
+            camera.position.z = cameraDistance * Math.cos(cameraAngle.phi);
+            camera.lookAt(0, 0, 0);
+            camera.updateProjectionMatrix();
+        }
+    
+        function handleToBall() {
+            currentState = 'EXPLODE';
+            cameraDistance = camera.position.length();
+            cameraAngle.phi = Math.acos(THREE.MathUtils.clamp(camera.position.z / cameraDistance, -1, 1));
+            cameraAngle.theta = Math.atan2(camera.position.y, camera.position.x);
+            photoInstances.forEach(p => p.explode());
+            showAnnivMsg();
+        }
+    
+        function handleToHeart() {
+            currentState = 'HEART';
+            camera.position.set(0, 0, 40);
+            camera.lookAt(0, 0, 0);
+            cameraAngle.phi = Math.PI / 2;
+            cameraAngle.theta = 0;
+            cameraDistance = 40;
+            photoInstances.forEach(p => p.reset());
+        }
+    
+        function createStars() {
+            const vertices = [];
+            for (let i = 0; i < 2000; i++) {
+                vertices.push(THREE.MathUtils.randFloatSpread(200), THREE.MathUtils.randFloatSpread(200), THREE.MathUtils.randFloatSpread(200));
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+            stars = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xffffff, size: 0.2, transparent: true, opacity: 0.8 }));
+            scene.add(stars);
+        }
+    
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = Date.now() * 0.002;
+            if (currentState === 'HEART') {
+                const s = 1 + Math.sin(time * 1.5) * 0.04;
+                photoInstances.forEach(p => {
+                    p.group.scale.set(s, s, s);
+                    // 心形状态：照片使用 100% 亮度
+                    p.photoMat.color.set(0xffffff);
+                });
+            } else if (currentState === 'EXPLODE') {
+                // 球形状态下：照片始终正对相机，亮度保持约 90%
+                photoInstances.forEach(p => {
+                    p.group.lookAt(camera.position);
+                    p.photoMat.color.set(0xe6e6e6);
+                });
+            }
+            if (stars) stars.rotation.y += 0.0005;
+            renderer.render(scene, camera);
+        }
+    
+        init();
+        animate();
+    </script>
+</body>
+</html>
